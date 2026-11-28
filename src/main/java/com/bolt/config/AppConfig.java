@@ -9,6 +9,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 import org.springframework.validation.annotation.Validated;
 
+import java.util.ArrayList;
+import java.util.List;
+
 @Data
 @Validated
 @Component
@@ -43,6 +46,16 @@ public class AppConfig
     @Min(0)
     private long redirectCacheMaxAgeSeconds = 3600;
 
+    private boolean redisSslVerifyPeer = true;
+
+    private List<String> corsAllowedOrigins = List.of(
+        "http://localhost:5173",
+        "http://localhost:3000",
+        "http://localhost:8080",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:3000"
+    );
+
     /**
      * Normalize configured baseUrl by trimming whitespace and stripping trailing slashes.
      */
@@ -59,6 +72,44 @@ public class AppConfig
             normalized = normalized.substring(0, normalized.length() - 1);
         }
         this.baseUrl = normalized;
+    }
+
+    /**
+     * Normalize configured CORS origins by trimming whitespace, stripping trailing slashes,
+     * dropping blank entries, and rejecting wildcard '*' (incompatible with allowCredentials).
+     */
+    public void setCorsAllowedOrigins(List<String> corsAllowedOrigins)
+    {
+        if (corsAllowedOrigins == null)
+        {
+            this.corsAllowedOrigins = List.of();
+            return;
+        }
+        List<String> normalized = new ArrayList<>();
+        for (String origin : corsAllowedOrigins)
+        {
+            if (origin == null)
+            {
+                continue;
+            }
+            String trimmed = origin.trim();
+            while (trimmed.endsWith("/"))
+            {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+            if (trimmed.isEmpty())
+            {
+                continue;
+            }
+            if ("*".equals(trimmed))
+            {
+                throw new IllegalArgumentException(
+                    "Wildcard '*' is not allowed in app.cors-allowed-origins when credentials are enabled"
+                );
+            }
+            normalized.add(trimmed);
+        }
+        this.corsAllowedOrigins = List.copyOf(normalized);
     }
 }
 

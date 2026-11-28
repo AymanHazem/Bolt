@@ -1,15 +1,12 @@
 spring:
   mongodb:
-    host: ${MONGO_HOST}
-    port: ${MONGO_PORT}
-    database: ${MONGO_DATABASE}
-    username: ${MONGO_USERNAME}
-    password: ${MONGO_PASSWORD}
+    uri: ${MONGODB_URI:${MONGO_URI}}
 
   data:
     redis:
-      host: ${REDIS_HOST}
-      port: ${REDIS_PORT}
+      url: ${REDISCLOUD_URL:${REDIS_TLS_URL:${REDIS_URL}}}
 
 app:
   base-url: ${APP_BASE_URL}
+  redis-ssl-verify-peer: ${REDIS_SSL_VERIFY_PEER:false}
+  cors-allowed-origins: ${CORS_ALLOWED_ORIGINS:}

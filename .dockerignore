@@ -1,0 +1,13 @@
+.git
+.gitignore
+.env
+.env.*
+.idea
+.ua
+.agents
+docs
+target
+docker-compose.yml
+README.md
+HELP.md
+AGENTS.md

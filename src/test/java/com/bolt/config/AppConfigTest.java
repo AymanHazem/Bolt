@@ -4,7 +4,11 @@ import jakarta.validation.Validation;
 import jakarta.validation.Validator;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AppConfigTest {
 
@@ -34,5 +38,31 @@ class AppConfigTest {
         AppConfig invalidAliasLen = new AppConfig();
         invalidAliasLen.setAliasLength(0);
         assertThat(validator.validate(invalidAliasLen)).isNotEmpty();
+    }
+
+    @Test
+    void setCorsAllowedOriginsNormalizesAndFiltersBlankEntries() {
+        AppConfig config = new AppConfig();
+
+        config.setCorsAllowedOrigins(Arrays.asList(
+                " https://bolt.vercel.app/// ",
+                "   ",
+                null,
+                "https://custom.example.com/"
+        ));
+        assertThat(config.getCorsAllowedOrigins())
+                .containsExactly("https://bolt.vercel.app", "https://custom.example.com");
+
+        config.setCorsAllowedOrigins(null);
+        assertThat(config.getCorsAllowedOrigins()).isEmpty();
+    }
+
+    @Test
+    void setCorsAllowedOriginsRejectsWildcard() {
+        AppConfig config = new AppConfig();
+
+        assertThatThrownBy(() -> config.setCorsAllowedOrigins(List.of("*")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Wildcard '*'");
     }
 }
