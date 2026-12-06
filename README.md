@@ -52,6 +52,7 @@ Key variables:
 
 - `MONGO_USERNAME`, `MONGO_PASSWORD`, `MONGO_DATABASE`: MongoDB credentials.
 - `APP_BASE_URL`: The public URL of your instance (e.g., `https://bolt.io`).
+- `GOOGLE_CLIENT_ID`: Google OAuth 2.0 Web Client ID for verifying Bearer ID tokens (required in `prod`, optional in `local`).
 - `APP_DEFAULT_TTL_HOURS`: Default expiration time for links.
 
 ### 2. Launch Infrastructure
@@ -82,9 +83,10 @@ This will start:
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/urls` (`?includeQr=true`) | Create a shortened URL (optional inline base64 QR) |
+| `POST` | `/urls` (`?includeQr=true`) | Create a shortened URL (optional Google Bearer token for ownership) |
+| `GET` | `/urls/me` (`?q=&page=0&size=20`) | List/search authenticated user's active shortened URLs (requires Bearer token) |
 | `GET` | `/urls/{alias}` (`?includeQr=true`) | Get metadata for a specific alias (optional inline base64 QR) |
-| `DELETE` | `/urls/{alias}` | Deactivate/Delete a shortened URL |
+| `DELETE` | `/urls/{alias}` | Deactivate/Delete an owned shortened URL (requires owner Bearer token) |
 | `GET` | `/urls/{alias}/qr` | Retrieve the QR code image (PNG) |
 
 ### Redirection

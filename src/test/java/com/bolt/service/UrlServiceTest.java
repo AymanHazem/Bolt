@@ -1,11 +1,12 @@
 package com.bolt.service;
 
 import com.bolt.config.AppConfig;
+import com.bolt.dto.AliasAvailabilityResponse;
+import com.bolt.dto.AliasAvailabilityResponse.Reason;
 import com.bolt.dto.ShortenRequest;
 import com.bolt.dto.ShortenResponse;
 import com.bolt.exception.AliasAlreadyTakenException;
 import com.bolt.exception.AliasNotFoundException;
-import com.bolt.exception.ReservedAliasException;
 import com.bolt.model.UrlDocument;
 import com.bolt.repository.UrlRepository;
 import com.bolt.util.CacheConstants;
@@ -16,6 +17,10 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
@@ -127,13 +132,13 @@ class UrlServiceTest {
     }
 
     @Test
-    void createShortUrlRejectsReservedAliasesIncludingUrls() {
+    void createShortUrlRejectsReservedAliasesAsTakenConflictIncludingUrls() {
         ShortenRequest req = new ShortenRequest();
         req.setOriginalUrl("https://example.com");
         req.setCustomAlias("URLS");
 
         assertThatThrownBy(() -> urlService.createShortUrl(req))
-                .isInstanceOf(ReservedAliasException.class);
+                .isInstanceOf(AliasAlreadyTakenException.class);
         verify(urlRepository, never()).save(any());
     }
 
@@ -246,23 +251,125 @@ class UrlServiceTest {
     }
 
     @Test
-    void deleteUrlAtomicallyDeactivatesAndEvictsBothRedisKeysTwice() {
-        when(urlRepository.deactivateActive(eq("delme"), any(Instant.class))).thenReturn(true);
+    void createShortUrlStoresOwnerIdWhenAuthenticatedAndNullWhenAnonymous() {
+        ShortenRequest req = new ShortenRequest();
+        req.setOriginalUrl("https://example.com/owned");
+        req.setCustomAlias("owned1");
 
-        urlService.deleteUrl("delme");
+        ArgumentCaptor<UrlDocument> docCaptor = ArgumentCaptor.forClass(UrlDocument.class);
+        when(urlRepository.save(docCaptor.capture())).thenAnswer(inv -> inv.getArgument(0));
 
-        verify(urlRepository).deactivateActive(eq("delme"), any(Instant.class));
-        verify(redisTemplate, times(2)).delete(List.of(
+        urlService.createShortUrl(req, false, "google-sub-42");
+        assertThat(docCaptor.getValue().getOwnerId()).isEqualTo("google-sub-42");
+
+        req.setCustomAlias("anon01");
+        urlService.createShortUrl(req, false, null);
+        assertThat(docCaptor.getValue().getOwnerId()).isNull();
+    }
+
+    @Test
+    void deleteUrlAtomicallyDeactivatesOwnerMatchAndEvictsBothRedisKeys() {
+        when(urlRepository.deactivateActive(eq("delme"), eq("user-1"), any(Instant.class))).thenReturn(true);
+
+        urlService.deleteUrl("delme", "user-1");
+
+        verify(urlRepository).deactivateActive(eq("delme"), eq("user-1"), any(Instant.class));
+        verify(redisTemplate).delete(List.of(
                 CacheConstants.URL_CACHE_PREFIX + "delme",
                 CacheConstants.QR_CACHE_PREFIX + "delme"
         ));
     }
 
     @Test
-    void deleteUrlThrowsNotFoundWhenNoActiveDocumentModified() {
-        when(urlRepository.deactivateActive(eq("missing"), any(Instant.class))).thenReturn(false);
+    void deleteUrlThrowsNotFoundWithoutEvictingCacheWhenUnownedMissingOrAnonymous() {
+        when(urlRepository.deactivateActive(eq("missing"), eq("user-1"), any(Instant.class))).thenReturn(false);
 
-        assertThatThrownBy(() -> urlService.deleteUrl("missing"))
+        assertThatThrownBy(() -> urlService.deleteUrl("missing", "user-1"))
                 .isInstanceOf(AliasNotFoundException.class);
+        assertThatThrownBy(() -> urlService.deleteUrl("anon", null))
+                .isInstanceOf(AliasNotFoundException.class);
+        verify(redisTemplate, never()).delete(anyCollection());
+    }
+
+    @Test
+    void findMyUrlsClampsPagingSortsNewestFirstAndMapsWithoutQr() {
+        UrlDocument doc = UrlDocument.builder()
+                .alias("mine01")
+                .originalUrl("https://example.com/mine")
+                .ownerId("user-1")
+                .createdAt(Instant.now())
+                .active(true)
+                .build();
+        ArgumentCaptor<Pageable> pageableCaptor = ArgumentCaptor.forClass(Pageable.class);
+        when(urlRepository.findOwned(eq("user-1"), eq("mine"), any(Instant.class), pageableCaptor.capture()))
+                .thenReturn(new PageImpl<>(List.of(doc)));
+
+        Page<ShortenResponse> page = urlService.findMyUrls("user-1", "mine", -3, 500);
+
+        assertThat(pageableCaptor.getValue().getPageNumber()).isZero();
+        assertThat(pageableCaptor.getValue().getPageSize()).isEqualTo(100);
+        assertThat(pageableCaptor.getValue().getSort().getOrderFor("createdAt").getDirection())
+                .isEqualTo(Sort.Direction.DESC);
+        assertThat(page.getContent()).singleElement().satisfies(item -> {
+            assertThat(item.getAlias()).isEqualTo("mine01");
+            assertThat(item.getQrCode()).isNull();
+        });
+        verify(qrService, never()).generateQr(anyString());
+    }
+
+    @Test
+    void checkAliasAvailabilityRejectsInvalidAndTreatsReservedAsTakenWithoutTouchingRedisOrMongo() {
+        assertThat(urlService.checkAliasAvailability(null))
+                .isEqualTo(new AliasAvailabilityResponse("", false, Reason.INVALID_FORMAT));
+        assertThat(urlService.checkAliasAvailability("  ab  "))
+                .isEqualTo(new AliasAvailabilityResponse("ab", false, Reason.INVALID_FORMAT));
+        assertThat(urlService.checkAliasAvailability("bad!char"))
+                .isEqualTo(new AliasAvailabilityResponse("bad!char", false, Reason.INVALID_FORMAT));
+
+        assertThat(urlService.checkAliasAvailability("  AVAILABILITY "))
+                .isEqualTo(new AliasAvailabilityResponse("AVAILABILITY", false, Reason.TAKEN));
+        assertThat(urlService.checkAliasAvailability("urls"))
+                .isEqualTo(new AliasAvailabilityResponse("urls", false, Reason.TAKEN));
+
+        verify(stringValueOps, never()).get(anyString());
+        verify(urlRepository, never()).findByAliasAndActiveTrue(anyString());
+    }
+
+    @Test
+    void checkAliasAvailabilityShortCircuitsOnRedisHitWithoutQueryingMongo() {
+        when(stringValueOps.get(CacheConstants.URL_CACHE_PREFIX + "cached1"))
+                .thenReturn("1|https://example.com");
+
+        assertThat(urlService.checkAliasAvailability(" cached1 "))
+                .isEqualTo(new AliasAvailabilityResponse("cached1", false, Reason.TAKEN));
+
+        verify(urlRepository, never()).findByAliasAndActiveTrue(anyString());
+    }
+
+    @Test
+    void checkAliasAvailabilityFallsBackToMongoTreatingExpiredAndMissingAsAvailable() {
+        UrlDocument activeDoc = UrlDocument.builder()
+                .alias("taken1")
+                .originalUrl("https://example.com")
+                .expiresAt(Instant.now().plus(1, ChronoUnit.DAYS))
+                .active(true)
+                .build();
+        UrlDocument expiredDoc = UrlDocument.builder()
+                .alias("expired1")
+                .originalUrl("https://example.com")
+                .expiresAt(Instant.now().minus(1, ChronoUnit.MINUTES))
+                .active(true)
+                .build();
+
+        when(urlRepository.findByAliasAndActiveTrue("taken1")).thenReturn(Optional.of(activeDoc));
+        when(urlRepository.findByAliasAndActiveTrue("expired1")).thenReturn(Optional.of(expiredDoc));
+        when(urlRepository.findByAliasAndActiveTrue("free1")).thenReturn(Optional.empty());
+
+        assertThat(urlService.checkAliasAvailability("taken1"))
+                .isEqualTo(new AliasAvailabilityResponse("taken1", false, Reason.TAKEN));
+        assertThat(urlService.checkAliasAvailability("expired1"))
+                .isEqualTo(new AliasAvailabilityResponse("expired1", true, Reason.AVAILABLE));
+        assertThat(urlService.checkAliasAvailability("free1"))
+                .isEqualTo(new AliasAvailabilityResponse("free1", true, Reason.AVAILABLE));
     }
 }

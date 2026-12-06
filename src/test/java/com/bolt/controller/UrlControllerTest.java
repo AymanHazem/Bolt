@@ -1,5 +1,7 @@
 package com.bolt.controller;
 
+import com.bolt.dto.AliasAvailabilityResponse;
+import com.bolt.dto.AliasAvailabilityResponse.Reason;
 import com.bolt.dto.ShortenResponse;
 import com.bolt.exception.*;
 import com.bolt.service.UrlService;
@@ -9,6 +11,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.MediaType;
+import org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -16,6 +19,7 @@ import java.time.Instant;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -32,6 +36,7 @@ class UrlControllerTest {
     @BeforeEach
     void setUp() {
         mockMvc = MockMvcBuilders.standaloneSetup(new UrlController(urlService))
+                .setCustomArgumentResolvers(new AuthenticationPrincipalArgumentResolver())
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();
     }
@@ -45,7 +50,7 @@ class UrlControllerTest {
                 .createdAt(Instant.now())
                 .permanent(true)
                 .build();
-        when(urlService.createShortUrl(any(), eq(false))).thenReturn(res);
+        when(urlService.createShortUrl(any(), eq(false), isNull())).thenReturn(res);
 
         mockMvc.perform(post("/urls")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -57,20 +62,8 @@ class UrlControllerTest {
     }
 
     @Test
-    void reservedAliasReturnsStandard400ErrorShape() throws Exception {
-        when(urlService.createShortUrl(any(), eq(false))).thenThrow(new ReservedAliasException("urls"));
-
-        mockMvc.perform(post("/urls")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"originalUrl\":\"https://example.com\",\"customAlias\":\"urls\"}"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("RESERVED_ALIAS"))
-                .andExpect(jsonPath("$.timestamp").exists());
-    }
-
-    @Test
     void duplicateAliasReturnsStandard409ErrorShape() throws Exception {
-        when(urlService.createShortUrl(any(), eq(false))).thenThrow(new AliasAlreadyTakenException("taken"));
+        when(urlService.createShortUrl(any(), eq(false), isNull())).thenThrow(new AliasAlreadyTakenException("taken"));
 
         mockMvc.perform(post("/urls")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -130,7 +123,7 @@ class UrlControllerTest {
                 .andExpect(header().string("Cache-Control", "max-age=86400, public"))
                 .andExpect(content().bytes(png));
 
-        doThrow(new AliasNotFoundException("missing")).when(urlService).deleteUrl("missing");
+        doThrow(new AliasNotFoundException("missing")).when(urlService).deleteUrl("missing", null);
 
         mockMvc.perform(delete("/urls/missing"))
                 .andExpect(status().isNotFound())
@@ -147,12 +140,33 @@ class UrlControllerTest {
                 .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("originalUrl:")))
                 .andExpect(jsonPath("$.timestamp").exists());
 
-        when(urlService.createShortUrl(any(), eq(false))).thenThrow(new IllegalArgumentException("Illegal character in path"));
+        when(urlService.createShortUrl(any(), eq(false), isNull())).thenThrow(new IllegalArgumentException("Illegal character in path"));
 
         mockMvc.perform(post("/urls")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"originalUrl\":\"https://example.com/ok\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_ARGUMENT"));
+    }
+
+    @Test
+    void checkAliasAvailabilityReturnsNoStoreJsonAndDefaultsMissingParam() throws Exception {
+        when(urlService.checkAliasAvailability("my-link"))
+                .thenReturn(new AliasAvailabilityResponse("my-link", true, Reason.AVAILABLE));
+        when(urlService.checkAliasAvailability(""))
+                .thenReturn(new AliasAvailabilityResponse("", false, Reason.INVALID_FORMAT));
+
+        mockMvc.perform(get("/urls/availability").param("alias", "my-link"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.alias").value("my-link"))
+                .andExpect(jsonPath("$.available").value(true))
+                .andExpect(jsonPath("$.reason").value("AVAILABLE"));
+
+        mockMvc.perform(get("/urls/availability"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.available").value(false))
+                .andExpect(jsonPath("$.reason").value("INVALID_FORMAT"));
     }
 }

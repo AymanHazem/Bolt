@@ -1,12 +1,12 @@
 package com.bolt.service;
 
 import com.bolt.config.AppConfig;
+import com.bolt.dto.AliasAvailabilityResponse;
 import com.bolt.dto.CachedUrlEntry;
 import com.bolt.dto.ShortenRequest;
 import com.bolt.dto.ShortenResponse;
 import com.bolt.exception.AliasAlreadyTakenException;
 import com.bolt.exception.AliasNotFoundException;
-import com.bolt.exception.ReservedAliasException;
 import com.bolt.model.UrlDocument;
 import com.bolt.repository.UrlRepository;
 import com.bolt.util.CacheConstants;
@@ -14,6 +14,10 @@ import com.bolt.util.UrlServiceUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -36,10 +40,15 @@ public class UrlService
 
     public ShortenResponse createShortUrl(ShortenRequest request)
     {
-        return createShortUrl(request, false);
+        return createShortUrl(request, false, null);
     }
 
     public ShortenResponse createShortUrl(ShortenRequest request, boolean includeQr)
+    {
+        return createShortUrl(request, includeQr, null);
+    }
+
+    public ShortenResponse createShortUrl(ShortenRequest request, boolean includeQr, String ownerId)
     {
         validateTargetUrl(request.getOriginalUrl());
 
@@ -51,11 +60,11 @@ public class UrlService
         UrlDocument saved;
         if (StringUtils.hasText(requestedCustomAlias))
         {
-            saved = saveWithCustomAlias(requestedCustomAlias.trim(), request.getOriginalUrl(), now, expiresAt);
+            saved = saveWithCustomAlias(requestedCustomAlias.trim(), request.getOriginalUrl(), ownerId, now, expiresAt);
         }
         else
         {
-            saved = saveWithGeneratedAlias(request.getOriginalUrl(), now, expiresAt);
+            saved = saveWithGeneratedAlias(request.getOriginalUrl(), ownerId, now, expiresAt);
         }
 
         cacheUrlEntry(saved.getAlias(), saved.getOriginalUrl(), permanent, saved.getExpiresAt());
@@ -89,17 +98,45 @@ public class UrlService
         return generateAndCacheQrBytes(doc.getAlias(), doc.getExpiresAt());
     }
 
-    public void deleteUrl(String alias)
+    public void deleteUrl(String alias, String ownerId)
     {
-        urlCacheService.evict(alias);
-        boolean deactivated = urlRepository.deactivateActive(alias, Instant.now());
-        if (!deactivated)
+        // Evict only after atomic owner-verified deactivation so non-owners cannot flush cached links.
+        if (!StringUtils.hasText(ownerId) || !urlRepository.deactivateActive(alias, ownerId, UrlServiceUtil.now()))
         {
-            log.debug("Alias not found, inactive, or expired on delete: {}", alias);
+            log.debug("Alias not found, unowned, inactive, or expired on delete: {}", alias);
             throw new AliasNotFoundException(alias);
         }
         urlCacheService.evict(alias);
         log.info("Deleted URL alias: {}", alias);
+    }
+
+    public Page<ShortenResponse> findMyUrls(String ownerId, String q, int page, int size)
+    {
+        int safePage = Math.max(0, page);
+        int safeSize = Math.clamp(size, 1, 100);
+        Pageable pageable = PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAt"));
+        return urlRepository.findOwned(ownerId, q, UrlServiceUtil.now(), pageable)
+            .map(doc -> mapToResponse(doc, null));
+    }
+
+    public AliasAvailabilityResponse checkAliasAvailability(String rawAlias)
+    {
+        String alias = rawAlias == null ? "" : rawAlias.trim();
+        if (!CacheConstants.ALIAS_PATTERN.matcher(alias).matches())
+        {
+            return new AliasAvailabilityResponse(alias, false, AliasAvailabilityResponse.Reason.INVALID_FORMAT);
+        }
+        if (CacheConstants.RESERVED_ALIASES.contains(alias.toLowerCase(Locale.ROOT))
+            || urlCacheService.getUrl(alias) != null)
+        {
+            return new AliasAvailabilityResponse(alias, false, AliasAvailabilityResponse.Reason.TAKEN);
+        }
+        boolean taken = urlRepository.findByAliasAndActiveTrue(alias)
+            .filter(doc -> !UrlServiceUtil.isExpired(doc.getExpiresAt()))
+            .isPresent();
+        return taken
+            ? new AliasAvailabilityResponse(alias, false, AliasAvailabilityResponse.Reason.TAKEN)
+            : new AliasAvailabilityResponse(alias, true, AliasAvailabilityResponse.Reason.AVAILABLE);
     }
 
     private void validateTargetUrl(String originalUrl)
@@ -139,16 +176,16 @@ public class UrlService
         return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
     }
 
-    private UrlDocument saveWithCustomAlias(String alias, String originalUrl,
+    private UrlDocument saveWithCustomAlias(String alias, String originalUrl, String ownerId,
                                             Instant now, Instant expiresAt)
     {
         String normalizedAlias = alias.toLowerCase(Locale.ROOT);
         if (CacheConstants.RESERVED_ALIASES.contains(normalizedAlias))
         {
             log.warn("Attempted to use reserved alias: {}", alias);
-            throw new ReservedAliasException(alias);
+            throw new AliasAlreadyTakenException(alias);
         }
-        UrlDocument doc = buildDocument(alias, originalUrl, true, now, expiresAt);
+        UrlDocument doc = buildDocument(alias, originalUrl, ownerId, true, now, expiresAt);
         try
         {
             return urlRepository.save(doc);
@@ -172,7 +209,7 @@ public class UrlService
         }
     }
 
-    private UrlDocument saveWithGeneratedAlias(String originalUrl, Instant now, Instant expiresAt)
+    private UrlDocument saveWithGeneratedAlias(String originalUrl, String ownerId, Instant now, Instant expiresAt)
     {
         for (int attempt = 0; attempt < appConfig.getMaxAliasGenerationRetries(); attempt++)
         {
@@ -181,7 +218,7 @@ public class UrlService
             {
                 continue;
             }
-            UrlDocument doc = buildDocument(candidate, originalUrl, false, now, expiresAt);
+            UrlDocument doc = buildDocument(candidate, originalUrl, ownerId, false, now, expiresAt);
             try
             {
                 return urlRepository.save(doc);
@@ -195,12 +232,13 @@ public class UrlService
             appConfig.getMaxAliasGenerationRetries() + " attempts");
     }
 
-    private UrlDocument buildDocument(String alias, String originalUrl, boolean customAlias,
+    private UrlDocument buildDocument(String alias, String originalUrl, String ownerId, boolean customAlias,
                                       Instant now, Instant expiresAt)
     {
         return UrlDocument.builder()
             .alias(alias)
             .originalUrl(originalUrl)
+            .ownerId(ownerId)
             .customAlias(customAlias)
             .createdAt(now)
             .expiresAt(expiresAt)

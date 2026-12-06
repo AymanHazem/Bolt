@@ -33,11 +33,6 @@ public class GlobalExceptionHandler {
         return buildError(HttpStatus.CONFLICT, "CONFLICT", ex.getMessage());
     }
 
-    @ExceptionHandler(ReservedAliasException.class)
-    public ResponseEntity<ApiError> handleReservedAlias(ReservedAliasException ex) {
-        return buildError(HttpStatus.BAD_REQUEST, "RESERVED_ALIAS", ex.getMessage());
-    }
-
     @ExceptionHandler(QrGenerationException.class)
     public ResponseEntity<ApiError> handleQrGeneration(QrGenerationException ex) {
         return buildError(HttpStatus.INTERNAL_SERVER_ERROR, "QR_ERROR", "Failed to generate QR code");

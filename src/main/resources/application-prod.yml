@@ -8,5 +8,6 @@ spring:
 
 app:
   base-url: ${APP_BASE_URL}
+  google-client-id: ${GOOGLE_CLIENT_ID}
   redis-ssl-verify-peer: ${REDIS_SSL_VERIFY_PEER:false}
   cors-allowed-origins: ${CORS_ALLOWED_ORIGINS:}
